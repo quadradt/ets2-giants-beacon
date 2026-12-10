@@ -38,9 +38,9 @@ fi
 
 if [ ! -f /etc/udev/rules.d/99-giants-beacon.rules ]; then
 	echo "udev-Regel fehlt – installiere sie (sudo):"
-	sudo -S -p '' install -m 644 udev/99-giants-beacon.rules /etc/udev/rules.d/
-	sudo -S -p '' udevadm control --reload-rules
-	sudo -S -p '' udevadm trigger
+	sudo install -m 644 udev/99-giants-beacon.rules /etc/udev/rules.d/
+	sudo udevadm control --reload-rules
+	sudo udevadm trigger
 	echo "Rundumleuchten einmal ab- und wieder anstecken."
 fi
 
