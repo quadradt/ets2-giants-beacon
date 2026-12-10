@@ -1,11 +1,21 @@
 /* Test ohne Spiel: lädt das Plugin wie ETS2, meldet einen LKW und schaltet den
  * Beacon-Kanal. Steuert die echten Leuchten an, wenn sie angeschlossen sind.
  * Aufruf: test_harness ./ets2_giants_beacon.so [Kennzeichen] [LKW-ID] */
+#ifdef _WIN32
+#include <windows.h>
+#define dlopen(p, f) ((void *)LoadLibraryA(p))
+#define dlsym(h, n) ((void *)GetProcAddress((HMODULE)(h), n))
+#define dlerror() "LoadLibrary fehlgeschlagen"
+#define usleep(us) Sleep((us) / 1000)
+#else
 #include <dlfcn.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 typedef struct { uint32_t type; uint32_t pad; union { uint8_t b; const char *str; char raw[40]; } u; } value_t;
 typedef struct { const char *name; uint32_t index; uint32_t pad; value_t value; } named_t;

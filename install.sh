@@ -29,6 +29,12 @@ fi
 mkdir -p "$game/bin/linux_x64/plugins"
 install -m 755 "$so" "$game/bin/linux_x64/plugins/"
 echo "Plugin installiert: $game/bin/linux_x64/plugins/$so"
+# Für Spieler, die das Spiel unter Proton starten: Windows-Version daneben legen
+if [ -f ets2_giants_beacon.dll ]; then
+	mkdir -p "$game/bin/win_x64/plugins"
+	install -m 644 ets2_giants_beacon.dll "$game/bin/win_x64/plugins/"
+	echo "Windows-Plugin (für Proton) installiert: $game/bin/win_x64/plugins/ets2_giants_beacon.dll"
+fi
 
 if [ ! -f /etc/udev/rules.d/99-giants-beacon.rules ]; then
 	echo "udev-Regel fehlt – installiere sie (sudo):"

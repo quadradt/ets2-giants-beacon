@@ -8,27 +8,20 @@
  *         ets2-decrypt (MIT) nachgebaut
  *   SiiN  Klartext-SII (g_save_format "2")
  *
- * Bewusst ohne neue glibc-Symbole (kein stat(), kein strtol unter C23,
- * dlopen mit alter Symbolversion), damit das Plugin auch in älteren
- * Steam-Runtimes lädt.
+ * Betriebssystem-Zugriffe (Dateien, Ordner, Pfade) laufen über platform.h,
+ * damit derselbe Code unter Linux und Windows läuft.
  */
 #define _DEFAULT_SOURCE
 #include "savegame.h"
 
 #include <ctype.h>
-#include <dirent.h>
-#include <dlfcn.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
-__asm__(".symver dlopen,dlopen@GLIBC_2.2.5");
-__asm__(".symver dlsym,dlsym@GLIBC_2.2.5");
+#include "inflate.h"
+#include "platform.h"
 
 #include "beacon_table.h"
 
@@ -36,17 +29,14 @@ __asm__(".symver dlsym,dlsym@GLIBC_2.2.5");
 /* Hilfsfunktionen                                                     */
 /* ------------------------------------------------------------------ */
 
-/* stat() über den Syscall – das glibc-Symbol stat@GLIBC_2.33 wäre zu neu. */
-static int file_mtime(const char *path, time_t *mt, long long *size)
+static char *xstrndup(const char *p, size_t n)
 {
-	struct stat st;
-	if (syscall(SYS_newfstatat, AT_FDCWD, path, &st, 0) != 0)
-		return -1;
-	if (mt)
-		*mt = st.st_mtime;
-	if (size)
-		*size = st.st_size;
-	return 0;
+	char *r = (char *)malloc(n + 1);
+	if (r) {
+		memcpy(r, p, n);
+		r[n] = 0;
+	}
+	return r;
 }
 
 static uint64_t fnv(const void *p, size_t n, uint64_t h)
@@ -60,7 +50,7 @@ static uint64_t fnv(const void *p, size_t n, uint64_t h)
 
 static unsigned char *read_file(const char *path, size_t *len)
 {
-	FILE *f = fopen(path, "rb");
+	FILE *f = plat_fopen(path, "rb");
 	if (!f)
 		return NULL;
 	size_t cap = 1 << 20, n = 0;
@@ -177,31 +167,11 @@ static const uint8_t SII_KEY[32] = {
 	0xc2, 0x73, 0x71, 0x56, 0x3f, 0xbf, 0x1f, 0x3c, 0x9e, 0xdf, 0x6b, 0x11, 0x82, 0x5a, 0x5d, 0x0a,
 };
 
-typedef int (*uncompress_fn)(unsigned char *, unsigned long *, const unsigned char *, unsigned long);
-
-static uncompress_fn get_uncompress(void)
-{
-	static uncompress_fn fn = NULL;
-	static int tried = 0;
-	if (!tried) {
-		tried = 1;
-		void *h = dlopen("libz.so.1", RTLD_NOW | RTLD_LOCAL);
-		if (h)
-			fn = (uncompress_fn)dlsym(h, "uncompress");
-	}
-	return fn;
-}
-
 /* ScsC entschlüsseln und entpacken. Liefert neuen Puffer oder NULL. */
 static unsigned char *scsc_decode(const unsigned char *d, size_t n, size_t *outlen, char *err, size_t errn)
 {
 	if (n < 56 + 16 || (n - 56) % 16) {
 		snprintf(err, errn, "ScsC-Datei zu kurz");
-		return NULL;
-	}
-	uncompress_fn unc = get_uncompress();
-	if (!unc) {
-		snprintf(err, errn, "libz.so.1 nicht gefunden");
 		return NULL;
 	}
 	aes_init_tables();
@@ -232,8 +202,8 @@ static unsigned char *scsc_decode(const unsigned char *d, size_t n, size_t *outl
 		free(plain);
 		return NULL;
 	}
-	unsigned long olen = dsize;
-	int rc = unc(out, &olen, plain, clen - pad);
+	size_t olen = dsize;
+	int rc = zlib_inflate(out, &olen, plain, clen - pad);
 	free(plain);
 	if (rc != 0) {
 		free(out);
@@ -459,7 +429,7 @@ static int bsii_index(save_t *s)
 			struct_t *st = &s->structs[sid];
 			if (st->name)   /* doppelte Definition: erste gewinnt */
 				st = NULL;
-			char *name = strndup((const char *)c.d + c.pos, nl);
+			char *name = xstrndup((const char *)c.d + c.pos, nl);
 			c.pos += nl;
 			field_t *fields = NULL;
 			uint32_t nf = 0;
@@ -475,7 +445,7 @@ static int bsii_index(save_t *s)
 					return -1;
 				fields = nfp;
 				fields[nf].type = ft;
-				fields[nf].name = strndup((const char *)c.d + c.pos, fl);
+				fields[nf].name = xstrndup((const char *)c.d + c.pos, fl);
 				nf++;
 				c.pos += fl;
 				if (ft == 55) {   /* Ordinal-Stringtabelle überspringen */
@@ -730,7 +700,7 @@ void save_load_extra_table(const char *path)
 	free(extra);
 	extra = NULL;
 	nextra = 0;
-	FILE *f = fopen(path, "r");
+	FILE *f = plat_fopen(path, "r");
 	if (!f)
 		return;
 	char line[512];
@@ -1068,83 +1038,39 @@ done:
 
 typedef struct {
 	char best[1024];
-	time_t mt;
+	long long mt;
+	const char *dir;
+	char sub[1024];
 } latest_t;
 
-/* profiles_dir/<profil>/save/<slot>/game.sii */
-static void scan_profiles(const char *profiles_dir, latest_t *l)
+static void slot_cb(void *vctx, const char *name)
 {
-	DIR *pd = opendir(profiles_dir);
-	if (!pd)
-		return;
-	struct dirent *pe;
-	while ((pe = readdir(pd))) {
-		if (pe->d_name[0] == '.')
-			continue;
-		char sd[1024];
-		snprintf(sd, sizeof sd, "%s/%s/save", profiles_dir, pe->d_name);
-		DIR *sv = opendir(sd);
-		if (!sv)
-			continue;
-		struct dirent *se;
-		while ((se = readdir(sv))) {
-			if (se->d_name[0] == '.')
-				continue;
-			char gp[1024];
-			time_t mt;
-			snprintf(gp, sizeof gp, "%s/%s/game.sii", sd, se->d_name);
-			if (file_mtime(gp, &mt, NULL) == 0 && mt > l->mt) {
-				l->mt = mt;
-				snprintf(l->best, sizeof l->best, "%s", gp);
-			}
-		}
-		closedir(sv);
+	latest_t *l = (latest_t *)vctx;
+	char gp[1100];
+	long long mt;
+	snprintf(gp, sizeof gp, "%s/%s/game.sii", l->sub, name);
+	if (plat_mtime(gp, &mt) == 0 && mt > l->mt) {
+		l->mt = mt;
+		snprintf(l->best, sizeof l->best, "%s", gp);
 	}
-	closedir(pd);
 }
 
-int save_find_latest(const char *game_id, char *path, size_t n, time_t *mtime)
+static void profile_cb(void *vctx, const char *name)
 {
-	const char *home = getenv("HOME");
-	if (!home)
-		return -1;
-	int ats = game_id && !strcmp(game_id, "ats");
-	const char *dir = ats ? "American Truck Simulator" : "Euro Truck Simulator 2";
-	const char *appid = ats ? "270880" : "227300";
+	latest_t *l = (latest_t *)vctx;
+	snprintf(l->sub, sizeof l->sub, "%s/%s/save", l->dir, name);
+	plat_list_dir(l->sub, slot_cb, l);
+}
+
+int save_find_latest(const char *game_id, char *path, size_t n, long long *mtime)
+{
+	static char roots[48][1024];
+	int nr = plat_profile_roots(game_id, roots, 48);
 	latest_t l;
 	memset(&l, 0, sizeof l);
-	char p[1024];
-
-	/* lokale Profile (auch Flatpak-Steam) */
-	const char *data_roots[] = {"%s/.local/share/%s", "%s/.var/app/com.valvesoftware.Steam/.local/share/%s",
-	                            "%s/.var/app/com.valvesoftware.Steam/data/%s"};
-	for (size_t i = 0; i < sizeof data_roots / sizeof *data_roots; i++) {
-		char base[900];
-		snprintf(base, sizeof base, data_roots[i], home, dir);
-		snprintf(p, sizeof p, "%s/profiles", base);
-		scan_profiles(p, &l);
-		snprintf(p, sizeof p, "%s/steam_profiles", base);
-		scan_profiles(p, &l);
-	}
-	/* Steam-Cloud-Profile: <steam>/userdata/<user>/<appid>/remote/profiles */
-	const char *steam_roots[] = {"%s/.local/share/Steam", "%s/.steam/steam",
-	                             "%s/.var/app/com.valvesoftware.Steam/.local/share/Steam",
-	                             "%s/.var/app/com.valvesoftware.Steam/data/Steam"};
-	for (size_t i = 0; i < sizeof steam_roots / sizeof *steam_roots; i++) {
-		char ud[900];
-		snprintf(ud, sizeof ud, steam_roots[i], home);
-		strncat(ud, "/userdata", sizeof ud - strlen(ud) - 1);
-		DIR *d = opendir(ud);
-		if (!d)
-			continue;
-		struct dirent *e;
-		while ((e = readdir(d))) {
-			if (e->d_name[0] == '.')
-				continue;
-			snprintf(p, sizeof p, "%s/%s/%s/remote/profiles", ud, e->d_name, appid);
-			scan_profiles(p, &l);
-		}
-		closedir(d);
+	for (int i = 0; i < nr; i++) {
+		l.dir = roots[i];
+		plat_list_dir(roots[i], profile_cb, &l);
 	}
 	if (!l.best[0])
 		return -1;

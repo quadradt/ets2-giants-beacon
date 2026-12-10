@@ -10,16 +10,25 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - run: make && make test
-      - name: Archiv packen
+      - name: MinGW und Wine
+        run: sudo apt-get update && SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" apt-get install -y gcc-mingw-w64-x86-64 wine64
+      - run: make && make windows && make test
+      - name: Archive packen
         run: |
-          d=ets2-giants-beacon-${GITHUB_REF_NAME}-linux-x64
-          mkdir -p "$d/udev"
-          cp ets2_giants_beacon.so savecheck install.sh README.md LICENSE.md "$d/"
-          cp udev/99-giants-beacon.rules "$d/udev/"
-          tar czf "$d.tar.gz" "$d"
+          v=${GITHUB_REF_NAME}
+          l=ets2-giants-beacon-$v-linux-x64
+          mkdir -p "$l/udev"
+          cp ets2_giants_beacon.so ets2_giants_beacon.dll savecheck install.sh README.md LICENSE.md "$l/"
+          cp udev/99-giants-beacon.rules "$l/udev/"
+          tar czf "$l.tar.gz" "$l"
+          w=ets2-giants-beacon-$v-windows-x64
+          mkdir -p "$w"
+          cp ets2_giants_beacon.dll savecheck.exe beacontest.exe install.ps1 install.bat README.md LICENSE.md "$w/"
+          zip -r "$w.zip" "$w"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             ets2-giants-beacon-*-linux-x64.tar.gz
+            ets2-giants-beacon-*-windows-x64.zip
             ets2_giants_beacon.so
+            ets2_giants_beacon.dll

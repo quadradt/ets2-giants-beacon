@@ -8,5 +8,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - name: MinGW und Wine
+        run: sudo apt-get update && SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" apt-get install -y gcc-mingw-w64-x86-64 wine64
       - run: make
+      - run: make windows
       - run: make test

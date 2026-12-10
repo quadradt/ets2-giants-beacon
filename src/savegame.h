@@ -9,7 +9,6 @@
 #define ETS2_BEACON_SAVEGAME_H
 
 #include <stddef.h>
-#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,7 +33,7 @@ typedef struct {
 
 /* Sucht den zuletzt geschriebenen game.sii. game_id: "eut2" oder "ats".
  * Liefert 0 bei Erfolg. */
-int save_find_latest(const char *game_id, char *path, size_t n, time_t *mtime);
+int save_find_latest(const char *game_id, char *path, size_t n, long long *mtime);
 
 /* Lädt eine Zusatz-Tabelle "schlüssel<TAB>round|blink" (z. B. für Mods). */
 void save_load_extra_table(const char *path);

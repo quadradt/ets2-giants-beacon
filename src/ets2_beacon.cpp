@@ -3,29 +3,23 @@
  *
  * Spiegelt den Kanal "truck.light.beacon" aus Euro Truck Simulator 2 /
  * American Truck Simulator auf alle angeschlossenen GIANTS-Beacons
- * (USB 340d:1710). Das Plugin schreibt selbst auf /dev/hidrawN, ein
- * Hintergrunddienst ist nicht nötig.
+ * (USB 340d:1710). Läuft unter Linux (.so) und Windows (.dll, auch Proton).
+ * Das Plugin spricht die Leuchten selbst an, ein Hintergrunddienst ist nicht nötig.
  *
  * Modus "auto": Das Plugin liest den Spielstand und erkennt, ob am LKW
  * drehende Rundumleuchten (-> round) oder LED-Blitzer (-> blink) verbaut sind.
  *
- * Konfiguration: ~/.config/ets2-beacon/config
+ * Konfiguration: ~/.config/ets2-beacon/config (Windows: %APPDATA%\ets2-beacon\config)
  *   mode=auto|round|blink   (Standard auto)
  *   fallback=round|blink    (wenn auto nichts erkennt, Standard round)
  *
  * (C++ nur, weil die SCS-SDK-Header C++ verlangen; der Code ist schlichtes C.)
  */
 
-#include <errno.h>
-#include <fcntl.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
-#include <dirent.h>
 
 #include "scssdk_telemetry.h"
 #include "eurotrucks2/scssdk_eut2.h"
@@ -36,12 +30,8 @@
 #include "common/scssdk_telemetry_common_configs.h"
 #include "common/scssdk_telemetry_truck_common_channels.h"
 
+#include "platform.h"
 #include "savegame.h"
-
-/* Alte Symbolversionen erzwingen, damit das Plugin auch in älteren Steam-
- * Runtimes (glibc < 2.34) lädt. Moderne glibc liefert diese weiterhin mit. */
-__asm__(".symver pthread_create,pthread_create@GLIBC_2.2.5");
-__asm__(".symver pthread_join,pthread_join@GLIBC_2.2.5");
 
 #define MAX_DEV 8
 #define RESEND_SEC 3.0      /* Hardware schaltet nach 10 s von selbst ab */
@@ -56,7 +46,7 @@ static const unsigned char P_ROUND[10] = {0x00, 0xFF, 0x01, 0x66, 0xC8, 0xFF, 0x
 enum { CFG_AUTO = -1 };
 
 static scs_log_t game_log = NULL;
-static pthread_t worker;
+static plat_thread_t worker;
 static int worker_started = 0;
 static volatile int running = 0;
 static volatile int beacon_on = 0;       /* vom Spiel-Thread gesetzt */
@@ -67,16 +57,16 @@ static volatile int detected = BEACON_UNKNOWN;
 static char game_id[16] = "eut2";
 
 /* Telemetrie-Daten des aktuellen LKW (geschützt durch hint_lock) */
-static pthread_mutex_t hint_lock = PTHREAD_MUTEX_INITIALIZER;
+static plat_mutex_t hint_lock = PLAT_MUTEX_INIT;
 static char hint_truck[96], hint_plate[64];
 
-static int devs[MAX_DEV];
+static plat_dev_t devs[MAX_DEV];
 static int ndev = 0;
 
 /* ---------- Log (nur im Spiel-Thread an die SDK-API weitergeben) ---------- */
 
 #define LOGQ 16
-static pthread_mutex_t logq_lock = PTHREAD_MUTEX_INITIALIZER;
+static plat_mutex_t logq_lock = PLAT_MUTEX_INIT;
 static char logq_msg[LOGQ][240];
 static scs_log_type_t logq_type[LOGQ];
 static int logq_n = 0;
@@ -84,7 +74,7 @@ static int logq_n = 0;
 static void logf_(scs_log_type_t type, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void logf_(scs_log_type_t type, const char *fmt, ...)
 {
-	pthread_mutex_lock(&logq_lock);
+	plat_lock(&logq_lock);
 	if (logq_n < LOGQ) {
 		va_list ap;
 		va_start(ap, fmt);
@@ -92,82 +82,54 @@ static void logf_(scs_log_type_t type, const char *fmt, ...)
 		va_end(ap);
 		logq_type[logq_n++] = type;
 	}
-	pthread_mutex_unlock(&logq_lock);
+	plat_unlock(&logq_lock);
 }
 
 static void flush_log(void)
 {
-	pthread_mutex_lock(&logq_lock);
+	plat_lock(&logq_lock);
 	for (int i = 0; i < logq_n; i++)
 		if (game_log)
 			game_log(logq_type[i], logq_msg[i]);
 	logq_n = 0;
-	pthread_mutex_unlock(&logq_lock);
+	plat_unlock(&logq_lock);
 }
 
 /* ---------- USB ---------- */
 
-static double now_sec(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return ts.tv_sec + ts.tv_nsec / 1e9;
-}
+static double now_sec(void) { return plat_now(); }
 
 static void close_devs(void)
 {
 	for (int i = 0; i < ndev; i++)
-		close(devs[i]);
+		plat_dev_close(&devs[i]);
 	ndev = 0;
 }
 
-/* Sucht /sys/class/hidraw/hidrawN mit HID_ID ...:0000340D:00001710. */
 static void scan_devs(void)
 {
+	char err[200];
 	close_devs();
-	DIR *d = opendir("/sys/class/hidraw");
-	if (!d)
-		return;
-	struct dirent *e;
-	while ((e = readdir(d)) && ndev < MAX_DEV) {
-		if (strncmp(e->d_name, "hidraw", 6) != 0)
-			continue;
-		char path[300], line[128];
-		snprintf(path, sizeof path, "/sys/class/hidraw/%s/device/uevent", e->d_name);
-		FILE *f = fopen(path, "r");
-		if (!f)
-			continue;
-		int match = 0;
-		while (fgets(line, sizeof line, f))
-			if (strncmp(line, "HID_ID=", 7) == 0 && strstr(line, ":0000340D:00001710"))
-				match = 1;
-		fclose(f);
-		if (!match)
-			continue;
-		snprintf(path, sizeof path, "/dev/%s", e->d_name);
-		int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-		if (fd >= 0)
-			devs[ndev++] = fd;
-		else
-			logf_(SCS_LOG_TYPE_warning, "[ets2-beacon] %s nicht oeffenbar: %s (udev-Regel installiert?)",
-			      path, strerror(errno));
-	}
-	closedir(d);
+	ndev = plat_dev_scan(devs, MAX_DEV, err, sizeof err);
+	if (err[0])
+		logf_(SCS_LOG_TYPE_warning, "[ets2-beacon] %s", err);
 }
 
 /* Liefert die Zahl erfolgreich beschriebener Geräte. */
 static int send_all(const unsigned char *p)
 {
 	int ok = 0;
-	for (int i = 0; i < ndev; i++)
-		if (write(devs[i], p, 10) == 10)
+	for (int i = 0; i < ndev; i++) {
+		int rc = plat_dev_write(&devs[i], p);
+		if (rc == 0)
 			ok++;
-		else if (errno != EAGAIN) {
+		else if (rc < 0) {
 			/* Gerät abgezogen o. ä. – beim nächsten Rescan neu suchen */
-			close(devs[i]);
+			plat_dev_close(&devs[i]);
 			devs[i] = devs[--ndev];
 			i--;
 		}
+	}
 	return ok;
 }
 
@@ -189,10 +151,10 @@ static const char *mode_name(int m)
 static void detect(int force)
 {
 	static char last_path[1024];
-	static time_t last_mt = 0;
+	static long long last_mt = 0;
 	static char last_hint[200];
 	char path[1024], hint_key[200], truck[96], plate[64];
-	time_t mt = 0;
+	long long mt = 0;
 
 	if (save_find_latest(game_id, path, sizeof path, &mt)) {
 		if (force)
@@ -200,10 +162,10 @@ static void detect(int force)
 			      mode_name(effective_mode()));
 		return;
 	}
-	pthread_mutex_lock(&hint_lock);
+	plat_lock(&hint_lock);
 	snprintf(truck, sizeof truck, "%s", hint_truck);
 	snprintf(plate, sizeof plate, "%s", hint_plate);
-	pthread_mutex_unlock(&hint_lock);
+	plat_unlock(&hint_lock);
 	snprintf(hint_key, sizeof hint_key, "%s|%s", truck, plate);
 
 	if (!force && mt == last_mt && !strcmp(path, last_path) && !strcmp(hint_key, last_hint))
@@ -228,9 +190,8 @@ static void detect(int force)
 	      mode_name(effective_mode()));
 }
 
-static void *worker_main(void *arg)
+static void worker_main(void)
 {
-	(void)arg;
 	int last = -1, last_ndev = -1, last_mode = -2;
 	double last_send = 0, last_scan = 0, last_savecheck = 0;
 	int was_on = 0;
@@ -270,11 +231,10 @@ static void *worker_main(void *arg)
 			last_mode = mode;
 			last_send = now_sec();
 		}
-		usleep(100 * 1000);
+		plat_sleep_ms(100);
 	}
 	send_all(P_OFF);
 	close_devs();
-	return NULL;
 }
 
 /* ---------- Konfiguration ---------- */
@@ -293,15 +253,12 @@ static int parse_mode(const char *v, int allow_auto)
 static void load_config(void)
 {
 	char dir[512], path[600];
-	const char *cfg = getenv("XDG_CONFIG_HOME");
-	const char *home = getenv("HOME");
-	if (cfg && *cfg)
-		snprintf(dir, sizeof dir, "%s/ets2-beacon", cfg);
-	else
-		snprintf(dir, sizeof dir, "%s/.config/ets2-beacon", home ? home : "");
+	plat_config_dir(dir, sizeof dir);
+	cfg_mode = CFG_AUTO;   /* Standardwerte (Plugin kann neu initialisiert werden) */
+	cfg_fallback = BEACON_ROUND;
 
 	snprintf(path, sizeof path, "%s/config", dir);
-	FILE *f = fopen(path, "r");
+	FILE *f = plat_fopen(path, "r");
 	if (f) {
 		char line[128];
 		while (fgets(line, sizeof line, f)) {
@@ -355,18 +312,18 @@ static SCSAPI_VOID on_config(const scs_event_t event, const void *const event_in
 		else if (!strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_license_plate))
 			snprintf(plate, sizeof plate, "%s", a->value.value_string.value);
 	}
-	pthread_mutex_lock(&hint_lock);
+	plat_lock(&hint_lock);
 	int changed = strcmp(truck, hint_truck) || strcmp(plate, hint_plate);
 	snprintf(hint_truck, sizeof hint_truck, "%s", truck);
 	snprintf(hint_plate, sizeof hint_plate, "%s", plate);
-	pthread_mutex_unlock(&hint_lock);
+	plat_unlock(&hint_lock);
 	if (changed) {
 		need_detect = 1;
 		logf_(SCS_LOG_TYPE_message, "[ets2-beacon] LKW gewechselt: id=%s Kennzeichen=%s", truck, plate);
 	}
 }
 
-SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_init_params_t *const params)
+extern "C" PLAT_EXPORT SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_init_params_t *const params)
 {
 	if (version != SCS_TELEMETRY_VERSION_1_00 && version != SCS_TELEMETRY_VERSION_1_01)
 		return SCS_RESULT_unsupported;
@@ -388,7 +345,7 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 	beacon_on = 0;
 	need_detect = 1;
 	running = 1;
-	if (pthread_create(&worker, NULL, worker_main, NULL) != 0) {
+	if (plat_thread_start(&worker, worker_main) != 0) {
 		running = 0;
 		game_log(SCS_LOG_TYPE_error, "[ets2-beacon] Thread-Start fehlgeschlagen");
 		return SCS_RESULT_generic_error;
@@ -399,11 +356,11 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 	return SCS_RESULT_ok;
 }
 
-SCSAPI_VOID scs_telemetry_shutdown(void)
+extern "C" PLAT_EXPORT SCSAPI_VOID scs_telemetry_shutdown(void)
 {
 	running = 0;
 	if (worker_started) {
-		pthread_join(worker, NULL);
+		plat_thread_join(&worker);
 		worker_started = 0;
 	}
 	flush_log();

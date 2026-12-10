@@ -1,4 +1,8 @@
 build/
 *.so
+*.dll
+*.exe
 /savecheck
 __pycache__/
+*.pdb
+*.lib
